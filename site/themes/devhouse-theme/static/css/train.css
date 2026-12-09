@@ -24,8 +24,12 @@
     bottom: 0;
     left: 0;
     pointer-events: none;
+    /* Own compositor layer, so scrolling (and the mobile toolbar sliding in
+       and out) doesn't repaint the 2587px train every frame. */
+    will-change: transform;
 }
 
 .animated-train {
     animation: moveTrain 12s linear infinite;
+    will-change: transform;
 }
