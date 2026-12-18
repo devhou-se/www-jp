@@ -1,0 +1,67 @@
+name: Deploy beta
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to build and deploy to the beta channel
+        required: true
+        default: main
+
+concurrency:
+  group: deploy-beta
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy branch to beta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup GCP credentials
+        run: |
+          echo '${{ secrets.GCP_SA_KEY }}' > $HOME/gcp-key.json
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$HOME/gcp-key.json" >> $GITHUB_ENV
+
+      - name: Process and upload images to GCS
+        run: |
+          go run go/image-processor/*.go
+
+      - name: Install Hugo
+        uses: peaceiris/actions-hugo@v2
+        with:
+          hugo-version: "0.123.0"
+
+      - name: Build site
+        run: |
+          cd site
+          hugo
+
+      - name: Deploy to Firebase beta channel
+        id: firebase
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: '${{ secrets.GITHUB_TOKEN }}'
+          firebaseServiceAccount: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_DEVHOUSE_80936 }}'
+          channelId: beta
+          expires: 30d
+          projectId: devhouse-80936
+          target: devhouse-blog
+
+      - name: Summary
+        env:
+          BRANCH: ${{ inputs.branch }}
+          URL: ${{ steps.firebase.outputs.details_url }}
+        run: |
+          echo "Deployed \`$BRANCH\` to beta: $URL" >> $GITHUB_STEP_SUMMARY
