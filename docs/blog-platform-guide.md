@@ -97,6 +97,10 @@ The deploy workflow (`.github/workflows/deploy.yaml`) builds and deploys the sit
 3. Deploys to Firebase Hosting
 4. Builds and pushes a Docker image
 
+### Beta Deploy Workflow
+
+The beta deploy workflow (`.github/workflows/deploy-beta.yaml`) builds any branch and deploys it to the Firebase Hosting `beta` preview channel, leaving the live site untouched. Run it from the Actions tab ("Deploy beta" → "Run workflow") and enter the branch name. The preview URL is shown in the run summary. Each run replaces the previous beta deploy, and the channel expires 30 days after the last deploy.
+
 ## Translation System
 
 The platform includes automatic translation of posts to Japanese using OpenAI:
