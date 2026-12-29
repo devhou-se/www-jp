@@ -1,7 +1,20 @@
 name: Post Archiver
 
+# Marks a published post as a draft when a maintainer comments "/archive" on
+# its issue.
+#
+# Security notes (see the incident on #797):
+#   * The whole trigger check is a GitHub expression, so the comment text is
+#     never handed to a shell at all.
+#   * Only org members / collaborators can trigger the workflow.
+#   * No token is left in .git/config; the publish step supplies it itself.
+
 on:
   issue_comment:
+    types: [created]
+
+# Nothing by default; each job asks for exactly what it uses.
+permissions: {}
 
 concurrency:
   group: archive-${{ github.event.issue.number }}
@@ -11,68 +24,59 @@ jobs:
   post:
     name: Archive post
     runs-on: ubuntu-latest
-    outputs:
-      valid: ${{ steps.check-comment.outputs.valid }}
+    if: >-
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, 'post') &&
+      github.event.comment.body == '/archive' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
     permissions:
       contents: write
-      issues: write
       pull-requests: write
-    if: contains(github.event.issue.labels.*.name, 'post')
+    env:
+      POST_NUMBER: ${{ github.event.issue.number }}
+      BRANCH: archive/${{ github.event.issue.number }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: main
+          persist-credentials: false
 
-      - name: Check comment
-        id: check-comment
-        run: |
-          echo "Comment: ${{ github.event.comment.body }}"
-          if [[ "${{ github.event.comment.body }}" == "/archive" ]]; then
-            echo "valid=true" >> $GITHUB_OUTPUT
-          else
-            echo "valid=false" >> $GITHUB_OUTPUT
-          fi
       - name: Setup Python with dependencies
-        if: steps.check-comment.outputs.valid == 'true'
         uses: ./.github/actions/setup-python-deps
 
       - name: Create branch
-        if: steps.check-comment.outputs.valid == 'true'
-        run: |
-          git checkout "archive/${{ github.event.issue.number }}" || git checkout -b "archive/${{ github.event.issue.number }}"
+        run: git switch -c "$BRANCH"
 
       - name: Archive post
-        if: steps.check-comment.outputs.valid == 'true'
-        env:
-          POST_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          python python/archiver.py
+        run: python python/archiver.py
+
       - name: Setup git bot
-        if: steps.check-comment.outputs.valid == 'true'
         uses: ./.github/actions/setup-git-bot
 
-      - name: Commit post
-        if: steps.check-comment.outputs.valid == 'true'
-        run: |
-          git add site/content/${{ github.event.issue.number }}.md
-          git commit -m "Archive post ${{ github.event.issue.number }}"
-          git push
-
-      - name: Create and merge PR
-        if: steps.check-comment.outputs.valid == 'true'
+      - name: Commit, push and merge
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh pr create --title "Archive post #${{ github.event.issue.number }}" --body "Archive post ${{ github.event.issue.number }}" --base main --head "archive/${{ github.event.issue.number }}"
-          gh pr merge --squash --delete-branch
+          git add "site/content/$POST_NUMBER.md"
+          git commit -m "Archive post $POST_NUMBER"
+
+          # Last step of the job: only now does git get the token.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: basic $auth"
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+          gh pr create --repo "$GITHUB_REPOSITORY" \
+            --title "Archive post #$POST_NUMBER" \
+            --body "Archive post $POST_NUMBER" \
+            --base main --head "$BRANCH"
+          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --squash --delete-branch
 
   update-gallery:
     name: Update Gallery
     uses: ./.github/workflows/gallery.yaml
     needs: post
-    if: needs.post.outputs.valid == 'true'
-    secrets: inherit
     permissions:
       contents: write
       pull-requests: write
@@ -81,7 +85,6 @@ jobs:
     name: Deploy
     uses: ./.github/workflows/deploy.yaml
     needs: update-gallery
-    if: needs.post.outputs.valid == 'true'
     secrets: inherit
     permissions:
       contents: write
@@ -91,17 +94,11 @@ jobs:
     name: Close issue
     runs-on: ubuntu-latest
     needs: deploy
-    if: needs.post.outputs.valid == 'true'
     permissions:
       issues: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
       - name: Close issue
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh issue close ${{ github.event.issue.number }}
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: gh issue close "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY"

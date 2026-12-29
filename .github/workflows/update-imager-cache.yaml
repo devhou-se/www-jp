@@ -26,17 +26,22 @@ jobs:
       with:
         go-version-file: go.mod
 
-    - name: Setup GCP credentials
-      run: |
-        echo '${{ secrets.GCP_SA_KEY }}' > $HOME/gcp-key.json
-        echo "GOOGLE_APPLICATION_CREDENTIALS=$HOME/gcp-key.json" >> $GITHUB_ENV
-
     - name: Create branch
       run: |
         git checkout -b "update/imager-cache"
 
     - name: Rebuild cache from GCS
-      run: go run go/image-processor/*.go --rebuild-cache
+      env:
+        GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+      run: |
+        # The key exists only for this step: a private temp file, removed
+        # on exit, never exported through $GITHUB_ENV to later steps.
+        key_file="$(mktemp "$RUNNER_TEMP/gcp-key.XXXXXX")"
+        trap 'rm -f "$key_file"' EXIT
+        printf '%s' "$GCP_SA_KEY" > "$key_file"
+        unset GCP_SA_KEY
+
+        GOOGLE_APPLICATION_CREDENTIALS="$key_file" go run go/image-processor/*.go --rebuild-cache
 
     - name: Setup git bot
       uses: ./.github/actions/setup-git-bot

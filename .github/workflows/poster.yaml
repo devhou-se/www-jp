@@ -1,98 +1,151 @@
 name: Post
 
+# Publishes an issue as a blog post when a maintainer comments "/post" on it.
+#
+# Security notes (see the incident on #797):
+#   * Comment, title and body text are attacker-controlled. They are only ever
+#     passed to steps through `env:` and never written into a `run:` script
+#     with ${{ }}, where the shell would execute them.
+#   * Only org members / collaborators can trigger the workflow.
+#   * No token is left in .git/config and no secret is exported to the whole
+#     job: each credential is handed to the single step that needs it.
+
 on:
   issue_comment:
+    types: [created]
+
+# Nothing by default; each job asks for exactly what it uses.
+permissions: {}
 
 concurrency:
   group: post-${{ github.event.issue.number }}
   cancel-in-progress: false
 
 jobs:
+  gate:
+    name: Check command
+    runs-on: ubuntu-latest
+    # Cheap pre-filter evaluated by GitHub, before any runner starts:
+    # an issue (not a PR), a "/post…" comment, from someone with repo access.
+    if: >-
+      !github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/post') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    permissions: {}
+    outputs:
+      valid: ${{ steps.parse.outputs.valid }}
+      translate: ${{ steps.parse.outputs.translate }}
+    steps:
+      - name: Parse comment
+        id: parse
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          # First line only, split on whitespace. Only fixed strings are ever
+          # written to the outputs.
+          first_line="${COMMENT_BODY%%$'\n'*}"
+          first_line="${first_line%$'\r'}"
+          read -r command option _ <<< "$first_line" || true
+
+          valid=false
+          translate=true
+          if [[ "$command" == "/post" ]]; then
+            valid=true
+          fi
+          if [[ "$option" == "--no-translate" ]]; then
+            translate=false
+          fi
+
+          echo "valid=$valid" >> "$GITHUB_OUTPUT"
+          echo "translate=$translate" >> "$GITHUB_OUTPUT"
+
   post:
     name: Create Post
     runs-on: ubuntu-latest
-    outputs:
-      valid: ${{ steps.check-comment.outputs.valid }}
+    needs: gate
+    if: needs.gate.outputs.valid == 'true'
     permissions:
       contents: write
       issues: write
       pull-requests: write
-    # if: contains(github.event.issue.labels.*.name, 'post')
+    env:
+      POST_NUMBER: ${{ github.event.issue.number }}
+      BRANCH: post/${{ github.event.issue.number }}
     steps:
+      - name: Add eyes reaction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: |
+          gh api --silent --method POST \
+            "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" \
+            -f content=eyes
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: main
+          # Keep the write token out of .git/config while post content is
+          # being processed; the publish step supplies it itself.
+          persist-credentials: false
 
-      - name: Check comment
-        id: check-comment
-        run: |
-          echo "Comment: ${{ github.event.comment.body }}"
-          echo ${{ github.event.comment.body }} | python3 python/comment-parser.py
-
-      - name: Add eyes reaction
-        if: steps.check-comment.outputs.valid == 'true'
-        run: |
-          curl -X POST -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" -d '{"content":"eyes"}' "https://api.github.com/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions"
       - name: Setup Python with dependencies
-        if: steps.check-comment.outputs.valid == 'true'
         uses: ./.github/actions/setup-python-deps
 
       - name: Create branch
-        if: steps.check-comment.outputs.valid == 'true'
-        run: |
-          git checkout "post/${{ github.event.issue.number }}" || git checkout -b "post/${{ github.event.issue.number }}"
+        run: git switch -c "$BRANCH"
 
       - name: Create post
-        if: steps.check-comment.outputs.valid == 'true'
         env:
           POST_TITLE: ${{ github.event.issue.title }}
           POST_BODY: ${{ github.event.issue.body }}
-          POST_NUMBER: ${{ github.event.issue.number }}
           POST_AUTHOR: ${{ github.event.issue.user.login }}
           POST_DATE: ${{ github.event.issue.created_at }}
-        run: |
-          python python/poster.py ${{ github.event.issue.number }}
-
-      - name: Setup GCP credentials
-        if: steps.check-comment.outputs.valid == 'true' && steps.check-comment.outputs.translate == 'true'
-        run: |
-          echo '${{ secrets.GCP_SA_KEY }}' > $HOME/gcp-key.json
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$HOME/gcp-key.json" >> $GITHUB_ENV
+        run: python python/poster.py "$POST_NUMBER"
 
       - name: Translate post
-        if: steps.check-comment.outputs.valid == 'true' && steps.check-comment.outputs.translate == 'true'
+        if: needs.gate.outputs.translate == 'true'
         env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           GOOGLE_CLOUD_PROJECT: devhouse-80936
         run: |
-          python python/translator.py ${{ github.event.issue.number }}
+          # The key exists only for this step: a private temp file, removed
+          # on exit, never exported through $GITHUB_ENV.
+          key_file="$(mktemp "$RUNNER_TEMP/gcp-key.XXXXXX")"
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s' "$GCP_SA_KEY" > "$key_file"
+          unset GCP_SA_KEY
+
+          GOOGLE_APPLICATION_CREDENTIALS="$key_file" \
+            python python/translator.py "$POST_NUMBER"
 
       - name: Setup git bot
-        if: steps.check-comment.outputs.valid == 'true'
         uses: ./.github/actions/setup-git-bot
 
-      - name: Commit post
-        if: steps.check-comment.outputs.valid == 'true'
-        run: |
-          git add site/content/${{ github.event.issue.number }}.md
-          git add site/static/images/avatars/
-          git commit -m "Add post for post ${{ github.event.issue.number }}"
-          git push
-
-      - name: Create and merge PR
-        if: steps.check-comment.outputs.valid == 'true'
+      - name: Commit, push and merge
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh pr create --title "Add post for post ${{ github.event.issue.number }}" --body "Add post for PR #${{ github.event.issue.number }}" --base main --head "post/${{ github.event.issue.number }}"
-          gh pr merge --squash --delete-branch
+          git add "site/content/$POST_NUMBER.md"
+          git add site/static/images/avatars/
+          git commit -m "Add post for post $POST_NUMBER"
+
+          # Last step of the job: only now does git get the token.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: basic $auth"
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+          gh pr create --repo "$GITHUB_REPOSITORY" \
+            --title "Add post for post $POST_NUMBER" \
+            --body "Add post for PR #$POST_NUMBER" \
+            --base main --head "$BRANCH"
+          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --squash --delete-branch
 
   update-gallery:
     name: Update Gallery
     uses: ./.github/workflows/gallery.yaml
     needs: post
-    if: needs.post.outputs.valid == 'true'
-    secrets: inherit
     permissions:
       contents: write
       pull-requests: write
@@ -101,7 +154,6 @@ jobs:
     name: Deploy
     uses: ./.github/workflows/deploy.yaml
     needs: update-gallery
-    if: needs.post.outputs.valid == 'true'
     secrets: inherit
     permissions:
       contents: write
@@ -111,7 +163,6 @@ jobs:
     name: Game NPC
     uses: ./.github/workflows/game-npc-pipeline.yaml
     needs: post
-    if: needs.post.outputs.valid == 'true'
     with:
       issue_number: "${{ github.event.issue.number }}"
     secrets: inherit
@@ -123,25 +174,24 @@ jobs:
     name: Notify
     runs-on: ubuntu-latest
     needs: deploy
-    if: needs.post.outputs.valid == 'true'
     permissions:
       issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMENT_ID: ${{ github.event.comment.id }}
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
-      - name: Remove eyes reaction
+      - name: Swap eyes reaction for thumbs up
         run: |
-          REACTION_ID=$(curl -X GET -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" | jq " .[] | select(.user.login == \"github-actions[bot]\") | .id ")
-          curl -X DELETE -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions/$REACTION_ID"
-
-      - name: Add success reaction
-        run: |
-          curl -X POST -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" -d '{"content":"+1"}' "https://api.github.com/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions"
+          reactions="repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions"
+          gh api "$reactions" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .content == "eyes") | .id' |
+            while read -r reaction_id; do
+              gh api --silent --method DELETE "$reactions/$reaction_id"
+            done
+          gh api --silent --method POST "$reactions" -f content=+1
 
       - name: Comment post link
         run: |
-          POST_URL="https://devhou.se/${{ github.event.issue.number }}"
-          curl -X POST -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" -d "{\"body\":\"Your post is live at: $POST_URL\"}" "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.issue.number }}/comments"
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body "Your post is live at: https://devhou.se/$ISSUE_NUMBER"

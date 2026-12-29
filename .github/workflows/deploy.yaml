@@ -23,23 +23,29 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: main
+          # This job never pushes, so don't leave a token in .git/config.
+          persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      - name: Setup GCP credentials
-        run: |
-          echo '${{ secrets.GCP_SA_KEY }}' > $HOME/gcp-key.json
-          echo "GOOGLE_APPLICATION_CREDENTIALS=$HOME/gcp-key.json" >> $GITHUB_ENV
-
       - name: Process and upload images to GCS
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
         run: |
-          go run go/image-processor/*.go
+          # The key exists only for this step: a private temp file, removed
+          # on exit, never exported through $GITHUB_ENV to later steps.
+          key_file="$(mktemp "$RUNNER_TEMP/gcp-key.XXXXXX")"
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s' "$GCP_SA_KEY" > "$key_file"
+          unset GCP_SA_KEY
+
+          GOOGLE_APPLICATION_CREDENTIALS="$key_file" go run go/image-processor/*.go
 
       - name: Install Hugo
-        uses: peaceiris/actions-hugo@v2
+        uses: peaceiris/actions-hugo@16361eb4acea8698b220b76c0d4e84e1fd22c61d # v2
         with:
           hugo-version: "0.123.0"
 
@@ -49,7 +55,7 @@ jobs:
           hugo
 
       - name: Deploy to Firebase
-        uses: FirebaseExtended/action-hosting-deploy@v0
+        uses: FirebaseExtended/action-hosting-deploy@29553fc0f0df023a63adbadd02d89f8e4011932a # v0
         with:
           repoToken: '${{ secrets.GITHUB_TOKEN }}'
           firebaseServiceAccount: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_DEVHOUSE_80936 }}'
